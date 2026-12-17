@@ -12,21 +12,21 @@ use Symfony\Component\Yaml\Yaml;
 
 class ArcheContext {
 
-    private Config $config;
+    protected Config $config;
     private RepoDb $repoDb;
-    private Ontology $ontology;
+    protected Ontology $ontology;
     protected PDO $pdo;
-    private Schema $schema;
+    protected Schema $schema;
 
     public function __construct(
             #[Autowire('%kernel.project_dir%')] string $projectDir,
     ) {
         
-        $configFile = $projectDir . '/src/arche-config/config-gui.yaml';
+        $configFile = ArcheConfigFile::resolve($projectDir);
         $this->config = new Config(Yaml::parseFile($configFile, Yaml::PARSE_OBJECT_FOR_MAP));
 
         $this->pdo = new PDO($this->config->dbConnStr);
-
+        
         $baseUrl = $this->config->rest->urlBase . $this->config->rest->pathBase;
         $this->schema = new Schema($this->config->schema);
         $headers = new Schema($this->config->rest->headers);

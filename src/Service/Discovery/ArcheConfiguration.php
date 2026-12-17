@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Service\Discovery;
 
+use App\Service\ArcheConfigFile;
 use RuntimeException;
 use Symfony\Component\DependencyInjection\Attribute\Autowire;
 use Symfony\Component\Yaml\Exception\ParseException;
@@ -11,16 +12,15 @@ use Symfony\Component\Yaml\Yaml;
 
 final class ArcheConfiguration
 {
-    private const CONFIG_PATH = '/src/arche-config/config-gui.yaml';
-
     public function __construct(
         #[Autowire('%kernel.project_dir%')] private readonly string $projectDir,
+        private readonly string $source = ArcheConfigFile::SOURCE,
     ) {
     }
 
     public function load(): array
     {
-        $configFile = $this->projectDir . self::CONFIG_PATH;
+        $configFile = ArcheConfigFile::resolve($this->projectDir, $this->source);
         try {
             $config = Yaml::parseFile($configFile);
         } catch (ParseException) {
