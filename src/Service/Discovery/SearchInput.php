@@ -16,11 +16,15 @@ final readonly class SearchInput
         'TopCollection', 'Collection', 'Resource', 'Person', 'Organisation',
         'Place', 'Publication', 'Project', 'Concept',
     ];
+    private const SUBJECT_FIELDS = [
+        'hasSubject', 'hasKeyword', 'hasTag', 'hasAccessRestriction', 'hasCategory',
+        'hasLanguage', 'hasLicense', 'hasLifeCycleStatus', 'hasOaiSet', 'hasRelatedDiscipline',
+    ];
     public const SCOPES = [
-        'main' => ['hasTitle', 'hasAlternativeTitle', 'hasDescription', 'hasSubject', 'hasKeyword'],
+        'main' => ['hasTitle', 'hasAlternativeTitle', 'hasDescription', ...self::SUBJECT_FIELDS],
         'title' => ['hasTitle', 'hasAlternativeTitle'],
         'description' => ['hasDescription'],
-        'subject' => ['hasSubject', 'hasKeyword'],
+        'subject' => self::SUBJECT_FIELDS,
     ];
     public const DATE_FIELDS = [
         'coverage' => ['hasCoverageStartDate', 'hasCoverageEndDate'],

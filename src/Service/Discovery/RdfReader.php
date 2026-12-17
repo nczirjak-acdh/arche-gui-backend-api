@@ -6,7 +6,7 @@ namespace App\Service\Discovery;
 
 use RuntimeException;
 
-/** Reads N-Triples without retaining a cache of every RDF term in the export. */
+/** Reads N-Triples returned by the ARCHE API. */
 final class RdfReader
 {
     private const TRIPLE = <<<'REGEX'
@@ -32,7 +32,7 @@ final class RdfReader
     }
 
     /** Return the subject and fact for one line, or null for whitespace and comments. */
-    public function triple(string $line, int $number): ?array
+    private function triple(string $line, int $number): ?array
     {
         $line = rtrim($line, "\r\n");
         $content = ltrim($line);

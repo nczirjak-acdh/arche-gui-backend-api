@@ -18,9 +18,9 @@ final class ArcheConfiguration
     ) {
     }
 
-    public function load(?string $configFile = null): array
+    public function load(): array
     {
-        $configFile ??= $this->projectDir . self::CONFIG_PATH;
+        $configFile = $this->projectDir . self::CONFIG_PATH;
         try {
             $config = Yaml::parseFile($configFile);
         } catch (ParseException) {

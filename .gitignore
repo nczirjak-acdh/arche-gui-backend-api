@@ -26,3 +26,6 @@
 # macOS metadata in every directory
 .DS_Store
 
+
+# Generated discovery vocabulary and build files
+/smsdb/

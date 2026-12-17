@@ -4,95 +4,163 @@ declare(strict_types=1);
 
 namespace App\Service\Discovery;
 
+use App\Service\ArcheContext;
+use Closure;
 use PDO;
-use Symfony\Component\DependencyInjection\Attribute\Autowire;
+use Psr\Log\LoggerInterface;
+use Symfony\Component\DependencyInjection\Attribute\AutowireServiceClosure;
+use Symfony\Contracts\Cache\CacheInterface;
+use Symfony\Contracts\Cache\ItemInterface;
 
-/** Reads the import snapshot. Co-occurrence suggestions do not expand the query. */
 final class Vocabulary
 {
-    public const DEFAULT_PATH = 'smsdb/topics.sqlite';
-
-    public readonly string $path;
+    // The materialized views include private records. Keep the concept ID from
+    // usage_raw so a private concept on a public record cannot supply a label.
+    private const PUBLIC_USAGE = <<<'SQL'
+        WITH readable AS NOT MATERIALIZED (
+            SELECT r.id FROM resources r
+            WHERE r.state = 'active' AND EXISTS (
+                SELECT 1 FROM metadata m
+                WHERE m.id = r.id AND m.property = :acl AND m.value = :role
+            )
+        ), visible AS NOT MATERIALIZED (
+            SELECT t.id, t.label, t.lang, t.normalized, u.id AS record, u.property, u.concept_id
+            FROM gui.terms t
+            JOIN gui.usage_raw u USING (label, lang)
+            JOIN readable p ON p.id = u.id
+            WHERE t.lang IN ('en', 'de') AND trim(t.label) <> ''
+              AND (u.concept_id IS NULL OR EXISTS (SELECT 1 FROM readable c WHERE c.id = u.concept_id))
+        )
+        SQL;
 
     public function __construct(
-        #[Autowire('%kernel.project_dir%')] string $projectDir,
-        #[Autowire('%env(default::ARCHE_DISCOVERY_VOCABULARY)%')] ?string $path = null,
+        #[AutowireServiceClosure(ArcheContext::class)] private readonly Closure $context,
+        private readonly ArcheClient $client,
+        private readonly LoggerInterface $logger,
+        private readonly CacheInterface $cache,
     ) {
-        $path = $path ?: self::DEFAULT_PATH;
-        $this->path = str_starts_with($path, '/') ? $path : $projectDir . '/' . $path;
     }
 
-    public static function normalize(string $text): string
+    /** @return array<string, array<string, string>> Queries keyed by language and display label. */
+    public function randomExamples(): array
     {
-        return preg_replace('/\p{Mn}/u', '', strtr(mb_strtolower(trim($text), 'UTF-8'), [
-            'ä' => 'a', 'ö' => 'o', 'ü' => 'u', 'ß' => 'ss',
-        ]));
+        try {
+            $rows = $this->rows(<<<'SQL'
+                , candidates AS (
+                    SELECT DISTINCT lang, trim(label) AS label FROM visible
+                    WHERE char_length(trim(label)) BETWEEN 2 AND 120 AND label ~ '[[:alnum:]]'
+                ), ranked AS (
+                    SELECT lang, label, row_number() OVER (PARTITION BY lang ORDER BY random()) AS n
+                    FROM candidates
+                )
+                SELECT lang, label FROM ranked WHERE n <= 15 ORDER BY n
+                SQL);
+        } catch (\RuntimeException $error) {
+            $this->unavailable($error);
+            return [];
+        }
+
+        $queries = [];
+        foreach ($rows as $row) {
+            $queries[$row['lang']][$row['label']] = $row['label'];
+        }
+        return $queries;
     }
 
     public function stats(): ?array
     {
-        $db = $this->connection();
-        if ($db === null) {
+        try {
+            return $this->cache->get('discovery.stats.' . sha1($this->client->baseUrl), function (ItemInterface $item): array {
+                $item->expiresAfter(300);
+                $stats = $this->rows(<<<'SQL'
+                    , usages AS MATERIALIZED (
+                        SELECT id, record, concept_id FROM visible
+                    ), concepts AS (
+                        SELECT DISTINCT id, concept_id FROM usages WHERE concept_id IS NOT NULL
+                    )
+                    SELECT count(DISTINCT id) AS terms,
+                           count(*) AS topic_statements,
+                           count(DISTINCT record) AS topic_records,
+                           (SELECT count(DISTINCT (a.a, a.b)) FROM gui.aliases a
+                            JOIN concepts c ON c.id = a.a AND c.concept_id = a.evidence
+                            JOIN concepts d ON d.id = a.b AND d.concept_id = a.evidence) AS alias_pairs,
+                           (SELECT count(*) FROM (
+                               SELECT r.a, r.b FROM gui.related r
+                               JOIN usages x ON x.id = r.a
+                               JOIN usages y ON y.id = r.b AND y.record = x.record
+                               GROUP BY r.a, r.b HAVING count(*) >= 3
+                           ) pairs) AS related_pairs
+                    FROM usages
+                    SQL)[0];
+
+                return $stats + [
+                    'source_type' => 'postgresql',
+                    'languages' => SearchInput::LANGUAGES,
+                    'terms_used_as_subject' => $stats['terms'],
+                    'selected_statements' => $stats['topic_statements'],
+                    'cooccurrence_skipped_records' => 0,
+                    'unresolved_topic_uris' => 0,
+                    'builder' => 'postgresql-views',
+                    'built_at' => null,
+                    'seconds' => null,
+                ];
+            });
+        } catch (\RuntimeException $error) {
+            $this->unavailable($error);
             return null;
         }
-
-        $stats = [];
-        foreach ($db->query('SELECT key, value FROM meta') as $row) {
-            $stats[$row['key']] = json_decode($row['value'], true, flags: JSON_THROW_ON_ERROR);
-        }
-        // Filesystem paths on the server are not part of the public contract.
-        if (isset($stats['source'])) {
-            $stats['source_name'] = basename($stats['source']);
-            unset($stats['source']);
-        }
-        return $stats;
     }
 
     public function analyze(string $query): array
     {
-        $db = $this->connection();
         $result = [
             'topics' => [],
             'expansions' => [],
             'evidence' => [],
             'related_suggestions' => [],
-            'available' => $db !== null,
+            'available' => false,
         ];
-        if ($db === null || $query === '') {
-            return $result;
-        }
 
-        $lookup = $db->prepare(<<<'SQL'
-            SELECT id, label, lang, record_count
-            FROM terms
-            WHERE normalized = ? AND lang IN ('en', 'de')
-            ORDER BY record_count DESC, id
-            LIMIT 20
-            SQL);
-        $matches = [];
-        foreach ($this->phrases($query) as $phrase) {
-            $lookup->execute([$phrase]);
-            foreach ($lookup->fetchAll() as $term) {
-                $matches[$term['id']] = $term;
+        // IDs are row numbers and may change at refresh. Hold one snapshot across all reads.
+        $owned = false;
+        try {
+            $db = ($this->context)()->getPdo();
+            if (!$db->inTransaction()) {
+                $owned = $db->beginTransaction();
+                $db->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
+            }
+            $matches = $this->matches($query);
+            if ($matches) {
+                $ids = ['ids' => implode(',', array_keys($matches))];
+                $examples = $this->examples($ids);
+                $aliases = $this->aliases($ids);
+                $relatedByTerm = $this->related($ids);
+            }
+            if ($owned) {
+                $db->commit();
+            }
+            $result['available'] = true;
+        } catch (\RuntimeException $error) {
+            $this->unavailable($error);
+            return $result;
+        } finally {
+            if ($owned && $db->inTransaction()) {
+                $db->rollBack();
             }
         }
 
         $suggestions = [];
         $expansions = [];
-        $matches = array_slice($matches, 0, 20, true);
         foreach ($matches as $term) {
             $id = (int) $term['id'];
             $result['topics'][] = $term['label'];
             $expansions[$term['label']] = true;
             $result['evidence'][] = $term + [
                 'matched_via' => 'source_label',
-                'provenance' => [
-                    'subject_examples' => $this->rows($db, 'SELECT record, property, topic_uri FROM usage WHERE term_id = ? ORDER BY record LIMIT 3', [$id]),
-                    'concept_examples' => $this->rows($db, 'SELECT uri, label_property FROM concept_labels WHERE term_id = ? ORDER BY uri LIMIT 3', [$id]),
-                ],
+                'provenance' => $examples[$id] ?? ['subject_examples' => [], 'concept_examples' => []],
             ];
 
-            foreach ($this->aliases($db, $id) as $alias) {
+            foreach ($aliases[$id] ?? [] as $alias) {
                 if (count($expansions) < 12 && mb_strlen($alias['label'], 'UTF-8') <= 120) {
                     $expansions[$alias['label']] = true;
                 }
@@ -102,7 +170,7 @@ final class Vocabulary
                 ];
             }
 
-            foreach ($this->related($db, $id) as $related) {
+            foreach ($relatedByTerm[$id] ?? [] as $related) {
                 $relatedId = $related['id'];
                 if (!isset($matches[$relatedId]) &&
                     $related['shared_records'] > ($suggestions[$relatedId]['shared_records'] ?? 0)) {
@@ -126,61 +194,155 @@ final class Vocabulary
         return $result;
     }
 
-    private function connection(): ?PDO
+    
+    private function matches(string $query): array
     {
-        if (!is_file($this->path)) {
-            return null;
+        if ($query === '') {
+            $this->rows('SELECT 1 FROM visible LIMIT 0');
+            return [];
         }
-        // Open the current snapshot for each operation so atomic rebuilds are visible.
-        $uri = str_replace('%2F', '/', rawurlencode($this->path));
-        return new PDO('sqlite:file:' . $uri . '?mode=ro', options: [
-            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-        ]);
-    }
-
-    private function phrases(string $query): array
-    {
-        $normalized = self::normalize($query);
-        preg_match_all('/[^\W_]+/u', $normalized, $matches);
-        $words = array_slice($matches[0], 0, 40);
-        $phrases = [$normalized];
+        preg_match_all('/[^\W_]+/u', $query, $tokens);
+        $words = array_slice($tokens[0], 0, 40);
+        $phrases = [$query];
         for ($start = 0; $start < count($words); ++$start) {
             for ($length = 1; $length <= min(6, count($words) - $start); ++$length) {
                 $phrases[] = implode(' ', array_slice($words, $start, $length));
             }
         }
-        return array_unique($phrases);
+
+        // Match the exact Unicode normalization used by gui.terms in a single lookup.
+        $rows = $this->rows(<<<'SQL'
+            , phrases AS (
+                SELECT regexp_replace(normalize(replace(translate(lower(trim(phrase)), 'äöü', 'aou'),
+                       'ß', 'ss'), NFD), '[\u0300-\u036f]', '', 'g') AS normalized,
+                       min(position) AS priority
+                FROM json_array_elements_text(:phrases) WITH ORDINALITY AS q(phrase, position)
+                GROUP BY 1
+            )
+            SELECT v.id, v.label, v.lang, count(*) AS record_count
+            FROM phrases p JOIN visible v USING (normalized)
+            GROUP BY v.id, v.label, v.lang, p.priority
+            ORDER BY p.priority, record_count DESC, v.id LIMIT 20
+            SQL, ['phrases' => json_encode(array_values(array_unique($phrases)), JSON_THROW_ON_ERROR)]);
+        return array_column($rows, null, 'id');
+    }
+    
+    /**
+     * Provide the example tags for the discovery search
+     * @param array $ids
+     * @return array
+     */
+    private function examples(array $ids): array
+    {
+        $rows = $this->rows(<<<'SQL'
+            , matched AS (
+                SELECT * FROM visible WHERE id = ANY(string_to_array(:ids, ',')::bigint[])
+            ), samples AS (
+                SELECT DISTINCT m.id, u.record, u.property
+                FROM matched m JOIN gui.usage u ON u.term_id = m.id
+                    AND u.record = m.record AND u.property = m.property
+            ), concepts AS (
+                SELECT DISTINCT m.id, m.concept_id, l.property
+                FROM matched m JOIN metadata l ON l.id = m.concept_id
+                    AND l.lang = m.lang AND l.value = m.label
+                WHERE l.property IN ('http://www.w3.org/2004/02/skos/core#prefLabel',
+                                     'http://www.w3.org/2004/02/skos/core#altLabel')
+            )
+            SELECT id, record, property, false AS concept FROM (
+                SELECT *, row_number() OVER (PARTITION BY id ORDER BY record, property) AS n FROM samples
+            ) s WHERE n <= 3
+            UNION ALL
+            SELECT id, concept_id, property, true FROM (
+                SELECT *, row_number() OVER (PARTITION BY id ORDER BY concept_id, property) AS n FROM concepts
+            ) c WHERE n <= 3
+            ORDER BY id, record, property
+            SQL, $ids);
+
+        $examples = [];
+        foreach ($rows as $row) {
+            $id = $row['id'];
+            $examples[$id] ??= ['subject_examples' => [], 'concept_examples' => []];
+            $uri = $this->client->baseUrl . '/' . $row['record'];
+            if ($row['concept']) {
+                $examples[$id]['concept_examples'][] = ['uri' => $uri, 'label_property' => $row['property']];
+            } else {
+                $examples[$id]['subject_examples'][] = [
+                    'record' => $uri,
+                    'property' => SearchService::SCHEMA . $row['property'],
+                    'topic_uri' => '',
+                ];
+            }
+        }
+        return $examples;
     }
 
-    private function aliases(PDO $db, int $id): array
+    private function aliases(array $ids): array
     {
-        return $this->rows($db, <<<'SQL'
-            SELECT t.id, t.label, t.lang, t.record_count, a.kind, a.evidence
-            FROM aliases a
-            JOIN terms t ON t.id = CASE WHEN a.a = ? THEN a.b ELSE a.a END
-            WHERE (a.a = ? OR a.b = ?) AND t.lang IN ('en', 'de')
-            ORDER BY t.record_count DESC, t.id
-            LIMIT 20
-            SQL, [$id, $id, $id]);
+        return $this->rows(<<<'SQL'
+            , pairs AS (
+                SELECT DISTINCT m.id AS origin, a.evidence,
+                       CASE WHEN a.a = m.id THEN a.b ELSE a.a END AS other
+                FROM visible m JOIN gui.aliases a ON (a.a = m.id OR a.b = m.id)
+                    AND a.evidence = m.concept_id
+                WHERE m.id = ANY(string_to_array(:ids, ',')::bigint[])
+            ), ranked AS (
+                SELECT p.origin, v.id, v.label, v.lang, count(*) AS record_count, p.evidence,
+                       row_number() OVER (PARTITION BY p.origin ORDER BY count(*) DESC, v.id, p.evidence) AS n
+                FROM pairs p JOIN visible v ON v.id = p.other
+                GROUP BY p.origin, v.id, v.label, v.lang, p.evidence
+                HAVING bool_or(v.concept_id = p.evidence)
+            )
+            SELECT origin, id, label, lang, record_count, 'same_concept' AS kind,
+                   :base || '/' || evidence AS evidence
+            FROM ranked WHERE n <= 20 ORDER BY origin, n
+            SQL, $ids + ['base' => $this->client->baseUrl], PDO::FETCH_GROUP);
     }
 
-    private function related(PDO $db, int $id): array
+    private function related(array $ids): array
     {
-        return $this->rows($db, <<<'SQL'
-            SELECT t.id, t.label, t.lang, t.record_count, r.shared_records, r.confidence
-            FROM related r
-            JOIN terms t ON t.id = CASE WHEN r.a = ? THEN r.b ELSE r.a END
-            WHERE (r.a = ? OR r.b = ?) AND t.lang IN ('en', 'de')
-            ORDER BY r.confidence DESC, r.shared_records DESC, t.id
-            LIMIT 8
-            SQL, [$id, $id, $id]);
+        // gui.related has an unnamed score column. Recalculate it for public usages only.
+        return $this->rows(<<<'SQL'
+            , matched AS (
+                SELECT id, record, count(*) OVER (PARTITION BY id) AS total
+                FROM visible WHERE id = ANY(string_to_array(:ids, ',')::bigint[])
+            ), pairs AS (
+                SELECT m.id AS origin, v.id, m.total, count(*) AS shared_records
+                FROM matched m JOIN gui.related r ON r.a = m.id OR r.b = m.id
+                JOIN visible v ON v.id = CASE WHEN r.a = m.id THEN r.b ELSE r.a END
+                    AND v.record = m.record
+                GROUP BY m.id, v.id, m.total HAVING count(*) >= 3
+            ), counts AS (
+                SELECT id, label, lang, count(*) AS record_count
+                FROM visible WHERE id IN (SELECT id FROM pairs) GROUP BY id, label, lang
+            ), scores AS (
+                SELECT p.origin, c.*, p.shared_records,
+                       p.shared_records::double precision / least(p.total, c.record_count) AS confidence
+                FROM pairs p JOIN counts c USING (id)
+            )
+            SELECT origin, id, label, lang, record_count, shared_records, confidence FROM (
+                SELECT *, row_number() OVER (
+                    PARTITION BY origin ORDER BY confidence DESC, shared_records DESC, id
+                ) AS n FROM scores
+            ) ranked WHERE n <= 8 ORDER BY origin, n
+            SQL, $ids, PDO::FETCH_GROUP);
     }
 
-    private function rows(PDO $db, string $sql, array $parameters): array
+    private function rows(string $sql, array $parameters = [], int $mode = 0): array
     {
-        $statement = $db->prepare($sql);
-        $statement->execute($parameters);
-        return $statement->fetchAll();
+        $context = ($this->context)();
+        $config = $context->getConfig()->asArray();
+        $acl = $config['accessControl']['schema']['read'] ?? $config['schema']['aclRead'] ?? null;
+        $role = $config['accessControl']['publicRole'] ?? $config['publicRole'] ?? null;
+        if (!is_string($acl) || trim($acl) === '' || !is_string($role) || trim($role) === '') {
+            throw new \RuntimeException('Missing public read configuration.');
+        }
+        $statement = $context->getPdo()->prepare(self::PUBLIC_USAGE . "\n" . $sql);
+        $statement->execute($parameters + ['acl' => $acl, 'role' => $role]);
+        return $statement->fetchAll(PDO::FETCH_ASSOC | $mode);
+    }
+
+    private function unavailable(\RuntimeException $error): void
+    {
+        $this->logger->warning('Discovery vocabulary unavailable.', ['code' => $error->getCode()]);
     }
 }
