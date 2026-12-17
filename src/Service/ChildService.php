@@ -7,7 +7,6 @@ use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HtmlSanitizer\HtmlSanitizer;
 use acdhOeaw\arche\lib\SearchConfig;
 use App\Helper\ArcheCoreHelper;
-use acdhOeaw\arche\lib\SearchTerm;
 use Symfony\Contracts\Translation\TranslatorInterface;
 
 class ChildService
@@ -95,8 +94,8 @@ class ChildService
         $helper = new \App\Helper\ArcheCoreHelper();
         $result = $helper->extractChildTreeView((array) $result, $this->repoDb->getBaseUrl(), $lang);
 
-        if (count((array) $result) == 0) {
-            return new \Symfony\Component\HttpFoundation\JsonResponse(json_encode([]), 200, ['Content-Type' => 'application/json']);
+        if ($result === []) {
+            return new JsonResponse([]);
         }
 
         $response = new \Symfony\Component\HttpFoundation\JsonResponse();
@@ -131,8 +130,11 @@ class ChildService
             (string) $schema->nextItem,
         ];
         
-        $searchTerm = new \acdhOeaw\arche\lib\SearchTerm($schema->parent, $this->repoDb->getBaseUrl() . $resId, type: SearchTerm::TYPE_RELATION);
-        $pdoStmt = $this->repoDb->getPdoStatementBySearchTerms([$searchTerm], $searchCfg);
+        $pdoStmt = $this->repoDb->getPdoStatementBySqlQuery(
+            'SELECT id FROM relations WHERE property = ? AND target_id = ?',
+            [(string) $schema->parent, $resId],
+            $searchCfg
+        );
         $resources = [];
         
         while ($triple = $pdoStmt->fetchObject()) {
